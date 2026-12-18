@@ -1,4 +1,5 @@
-﻿import pandas as pd
+﻿from datetime import datetime
+import pandas as pd
 import requests
 import streamlit as st
 
@@ -11,29 +12,11 @@ st.set_page_config(
 st.title("AI-Based Intelligent Underground Cable Fault Detection System")
 st.caption("Underground Soil Movement Prediction — Real-Time Monitoring & AI Risk Analysis")
 
-mode = st.sidebar.radio("Mode", ["Live Hardware (API)", "Simulation Mode"])
+# Initialize cloud/offline fallback storage
+if "local_readings" not in st.session_state:
+    st.session_state["local_readings"] = []
 
-colors = {"STABLE": "green", "WATCH": "blue", "WARNING": "orange", "CRITICAL": "red"}
-
-if mode == "Simulation Mode":
-    st.sidebar.header("Simulate Sensor Input")
-    si = st.sidebar.slider("Saturation Index (Si)", 0.0, 1.0, 0.40, 0.01)
-    tr = st.sidebar.slider("Tilt Rate (Tr deg/h)", 0.0, 1.2, 0.02, 0.01)
-    strain = st.sidebar.slider("Cable Strain (ue)", 0.0, 1600.0, 200.0, 10.0)
-    temp = st.sidebar.slider("Soil Temp (C)", 15.0, 45.0, 28.0, 0.5)
-
-    if st.sidebar.button("Send Reading to Backend Database"):
-        try:
-            r = requests.post(
-                f"{API_URL}/api/readings",
-                json={"si": si, "tr": tr, "strain": strain, "temp": temp, "source": "SIMULATOR"},
-                timeout=3,
-            )
-            st.sidebar.success(f"Saved: {r.json()['risk_label']}")
-        except Exception as e:
-            st.sidebar.error(f"Backend offline: {e}")
-
-    # Local preview calculation
+def calculate_risk(si: float, tr: float, strain: float):
     warn_count = 0
     level = 0
     for val, w1, w2, crit in [(si, 0.5, 0.7, 0.85), (tr, 0.05, 0.2, 0.5), (strain, 300, 600, 1000)]:
@@ -48,6 +31,41 @@ if mode == "Simulation Mode":
         level = 3
     risk_label = ["STABLE", "WATCH", "WARNING", "CRITICAL"][level]
     buzzer_on = level >= 2
+    return level, risk_label, buzzer_on
+
+mode = st.sidebar.radio("Mode", ["Live Hardware (API)", "Simulation Mode"])
+colors = {"STABLE": "green", "WATCH": "blue", "WARNING": "orange", "CRITICAL": "red"}
+
+if mode == "Simulation Mode":
+    st.sidebar.header("Simulate Sensor Input")
+    si = st.sidebar.slider("Saturation Index (Si)", 0.0, 1.0, 0.40, 0.01)
+    tr = st.sidebar.slider("Tilt Rate (Tr deg/h)", 0.0, 1.2, 0.02, 0.01)
+    strain = st.sidebar.slider("Cable Strain (ue)", 0.0, 1600.0, 200.0, 10.0)
+    temp = st.sidebar.slider("Soil Temp (C)", 15.0, 45.0, 28.0, 0.5)
+
+    level, risk_label, buzzer_on = calculate_risk(si, tr, strain)
+
+    if st.sidebar.button("Send Reading to Backend Database"):
+        payload = {"si": si, "tr": tr, "strain": strain, "temp": temp, "source": "SIMULATOR"}
+        try:
+            r = requests.post(f"{API_URL}/api/readings", json=payload, timeout=2)
+            r.raise_for_status()
+            st.sidebar.success(f"Saved to API Database: {r.json()['risk_label']}")
+        except Exception:
+            # Fallback to cloud session memory if FastAPI backend is offline
+            reading = {
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "si": si,
+                "tr": tr,
+                "strain": strain,
+                "temp": temp,
+                "risk_level": level,
+                "risk_label": risk_label,
+                "buzzer_on": int(buzzer_on),
+                "source": "SIMULATOR (Cloud)",
+            }
+            st.session_state["local_readings"].append(reading)
+            st.sidebar.success(f"Saved in Cloud Session: {risk_label}")
 
     st.markdown(f"### Current Risk Level: :{colors[risk_label]}[**{risk_label}**]")
     c1, c2, c3, c4 = st.columns(4)
@@ -64,18 +82,30 @@ else:
     if st.sidebar.button("Refresh Live Data"):
         st.rerun()
 
+    latest = {}
+    history = []
+    api_online = False
+
     try:
-        latest = requests.get(f"{API_URL}/api/readings/latest", timeout=3).json()
-        history = requests.get(f"{API_URL}/api/readings/history?limit=50", timeout=3).json()
+        latest = requests.get(f"{API_URL}/api/readings/latest", timeout=2).json()
+        history = requests.get(f"{API_URL}/api/readings/history?limit=50", timeout=2).json()
+        api_online = True
     except Exception:
-        st.warning("Cannot connect to Backend API. Start it with: `uvicorn backend.api:app --reload`")
-        st.stop()
+        # Use cloud session readings when running on Streamlit Cloud without FastAPI
+        history = st.session_state["local_readings"]
+        latest = history[-1] if history else {}
+
+    if not api_online:
+        st.info("Running in Cloud Standalone Mode (local FastAPI backend offline). Showing readings saved in this session.")
 
     if not latest:
-        st.info("Backend is online! No sensor readings yet. Send data from ESP32 or use Simulation Mode → 'Send Reading to Backend Database'.")
+        st.info("No sensor readings yet. Switch to **Simulation Mode** → click **Send Reading to Backend Database** to add a reading.")
     else:
         risk_label = latest["risk_label"]
-        st.markdown(f"### Current Risk Level: :{colors[risk_label]}[**{risk_label}**] *(Last update: {latest['timestamp']} via {latest['source']})*")
+        st.markdown(
+            f"### Current Risk Level: :{colors[risk_label]}[**{risk_label}**] "
+            f"*(Last update: {latest['timestamp']} via {latest['source']})*"
+        )
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Saturation (Si)", f"{latest['si']:.2f}")
         c2.metric("Tilt Rate", f"{latest['tr']:.2f} deg/h")
@@ -97,4 +127,7 @@ else:
                 st.line_chart(df.set_index("timestamp")[["strain", "temp"]])
 
             st.subheader("Recent Readings Log")
-            st.dataframe(df.iloc[::-1][["timestamp", "source", "si", "tr", "strain", "temp", "risk_label", "buzzer_on"]], use_container_width=True)
+            st.dataframe(
+                df.iloc[::-1][["timestamp", "source", "si", "tr", "strain", "temp", "risk_label", "buzzer_on"]],
+                use_container_width=True,
+            )
